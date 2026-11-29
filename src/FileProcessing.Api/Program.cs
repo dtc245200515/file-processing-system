@@ -1,4 +1,7 @@
 using FileProcessing.Api.Data;
+using FileProcessing.Api.Models;
+using FileProcessing.Api.Services;
+using FileProcessing.Shared.Messages;
 using FileProcessing.Shared.Models;
 using Microsoft.EntityFrameworkCore;
 
@@ -7,6 +10,12 @@ var builder = WebApplication.CreateBuilder(args);
 // Đăng ký DbContext với SQLite
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite("Data Source=/app/data/fileprocessing.db"));
+
+builder.Services.AddSingleton<RabbitMqPublisher>();
+
+// Trả enum dạng chữ ("Pending") thay vì số (0)
+builder.Services.ConfigureHttpJsonOptions(o =>
+    o.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
 builder.Services.AddOpenApi();
 
@@ -92,5 +101,83 @@ app.MapGet("/jobs", async (AppDbContext db) =>
     return Results.Ok(jobs);
 })
 .WithName("GetJobs");
+
+// =====================
+// POST /jobs — Tạo job xử lý và đẩy vào RabbitMQ
+// =====================
+app.MapPost("/jobs", async (CreateJobRequest req, AppDbContext db, RabbitMqPublisher publisher) =>
+{
+    if (!Enum.TryParse<ProcessingType>(req.ProcessingType, ignoreCase: true, out var type))
+        return Results.BadRequest(new { error = "ProcessingType phải là 'Thumbnail' hoặc 'Compress'." });
+
+    var file = await db.FileRecords.FindAsync(req.FileId);
+    if (file == null)
+        return Results.NotFound(new { error = $"Không tìm thấy file id = {req.FileId}." });
+
+    var job = new ProcessingJob
+    {
+        FileRecordId   = file.Id,
+        ProcessingType = type,
+        Status         = JobStatus.Pending,
+        CreatedAt      = DateTime.UtcNow
+    };
+    db.ProcessingJobs.Add(job);
+    await db.SaveChangesAsync();
+
+    try
+    {
+        await publisher.PublishAsync(new JobMessage
+        {
+            JobId          = job.Id,
+            FileRecordId   = file.Id,
+            FilePath       = file.FilePath,
+            ProcessingType = type.ToString()
+        });
+    }
+    catch (Exception ex)
+    {
+        job.Status       = JobStatus.Failed;
+        job.ErrorMessage = $"Không gửi được message tới RabbitMQ: {ex.Message}";
+        await db.SaveChangesAsync();
+        return Results.Problem(job.ErrorMessage, statusCode: 503);
+    }
+
+    return Results.Accepted($"/jobs/{job.Id}", new
+    {
+        job.Id,
+        job.FileRecordId,
+        ProcessingType = job.ProcessingType.ToString(),
+        Status         = job.Status.ToString(),
+        job.CreatedAt
+    });
+})
+.WithName("CreateJob");
+
+// =====================
+// GET /jobs/{id} — Xem trạng thái 1 job
+// =====================
+app.MapGet("/jobs/{id:int}", async (int id, AppDbContext db) =>
+{
+    var job = await db.ProcessingJobs
+        .Include(j => j.FileRecord)
+        .FirstOrDefaultAsync(j => j.Id == id);
+
+    if (job == null)
+        return Results.NotFound(new { error = $"Không tìm thấy job id = {id}." });
+
+    return Results.Ok(new
+    {
+        job.Id,
+        job.FileRecordId,
+        FileName       = job.FileRecord.OriginalFileName,
+        ProcessingType = job.ProcessingType.ToString(),
+        Status         = job.Status.ToString(),
+        job.ResultPath,
+        job.ErrorMessage,
+        job.CreatedAt,
+        job.ProcessedAt
+    });
+})
+.WithName("GetJobById");
 
 app.Run();
