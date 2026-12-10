@@ -1,12 +1,13 @@
 using System.Text;
 using System.Text.Json;
+using FileProcessing.Shared.Messages;
 using RabbitMQ.Client;
 
 namespace FileProcessing.Api.Services;
 
 public class RabbitMqPublisher : IAsyncDisposable
 {
-    public const string QueueName = "file-processing-jobs";
+    private const string QueueName = QueueNames.FileProcessingJobs;
 
     private readonly ConnectionFactory _factory;
     private readonly SemaphoreSlim _lock = new(1, 1);

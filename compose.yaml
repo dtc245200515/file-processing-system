@@ -21,6 +21,7 @@ services:
       - "5050:8080"
     volumes:
       - ./uploads:/app/uploads
+      - ./results:/app/results
       - ./data:/app/data
     environment:
       - ASPNETCORE_ENVIRONMENT=Development
@@ -28,3 +29,20 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: src/FileProcessing.Worker/Dockerfile
+    volumes:
+      - ./uploads:/app/uploads
+      - ./results:/app/results
+      - ./data:/app/data
+    environment:
+      - RabbitMQ__Host=rabbitmq
+      - Worker__DelaySeconds=3
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
