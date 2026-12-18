@@ -39,17 +39,30 @@ if (app.Environment.IsDevelopment())
 // =====================
 // POST /files — Upload file
 // =====================
-app.MapPost("/files", async (IFormFile file, AppDbContext db) =>
+app.MapPost("/files", async (IFormFile? file, AppDbContext db) =>
 {
     if (file == null || file.Length == 0)
-        return Results.BadRequest(new { error = "Không có file hoặc file rỗng." });
+        return Results.BadRequest(new { error = "Không có file hoặc file rỗng. Gửi file qua form-data với key 'file'." });
+
+    if (file.Length > FileRules.MaxFileSize)
+        return Results.Json(new { error = $"File quá lớn ({file.Length / 1024 / 1024.0:0.0} MB). Tối đa {FileRules.MaxFileSize / 1024 / 1024} MB." },
+            statusCode: StatusCodes.Status413PayloadTooLarge);
+
+    var originalName = Path.GetFileName(file.FileName);
+    var extension = Path.GetExtension(originalName).ToLowerInvariant();
+    if (!FileRules.AllowedExtensions.Contains(extension))
+        return Results.BadRequest(new
+        {
+            error = $"Loại file '{extension}' không được hỗ trợ.",
+            allowed = FileRules.AllowedExtensions.Order()
+        });
 
     // Tạo thư mục lưu file
     var uploadDir = Path.Combine(Directory.GetCurrentDirectory(), "uploads");
     Directory.CreateDirectory(uploadDir);
 
     // Tạo tên file duy nhất
-    var storedFileName = $"{Guid.NewGuid()}{Path.GetExtension(file.FileName)}";
+    var storedFileName = $"{Guid.NewGuid()}{extension}";
     var filePath = Path.Combine(uploadDir, storedFileName);
 
     // Lưu file lên disk
@@ -59,7 +72,7 @@ app.MapPost("/files", async (IFormFile file, AppDbContext db) =>
     // Lưu thông tin vào DB
     var record = new FileRecord
     {
-        OriginalFileName = file.FileName,
+        OriginalFileName = originalName,
         StoredFileName   = storedFileName,
         FilePath         = filePath,
         ContentType      = file.ContentType,
@@ -113,6 +126,9 @@ app.MapPost("/jobs", async (CreateJobRequest req, AppDbContext db, RabbitMqPubli
     var file = await db.FileRecords.FindAsync(req.FileId);
     if (file == null)
         return Results.NotFound(new { error = $"Không tìm thấy file id = {req.FileId}." });
+
+    if (type == ProcessingType.Thumbnail && !FileRules.ImageExtensions.Contains(Path.GetExtension(file.StoredFileName).ToLowerInvariant()))
+        return Results.BadRequest(new { error = "Thumbnail chỉ áp dụng cho file ảnh (.jpg, .jpeg, .png, .gif, .bmp, .webp)." });
 
     var job = new ProcessingJob
     {
@@ -173,6 +189,9 @@ app.MapGet("/jobs/{id:int}", async (int id, AppDbContext db) =>
         ProcessingType = job.ProcessingType.ToString(),
         Status         = job.Status.ToString(),
         job.ResultPath,
+        ResultUrl      = job.Status == JobStatus.Completed
+            ? $"/files/{job.FileRecordId}/result?type={job.ProcessingType}"
+            : null,
         job.ErrorMessage,
         job.CreatedAt,
         job.ProcessedAt
@@ -180,4 +199,71 @@ app.MapGet("/jobs/{id:int}", async (int id, AppDbContext db) =>
 })
 .WithName("GetJobById");
 
+// =====================
+// GET /files/{id}/result — Tải file kết quả đã xử lý
+// ?type=Thumbnail|Compress để chọn loại khi 1 file có nhiều job
+// =====================
+app.MapGet("/files/{id:int}/result", async (int id, string? type, AppDbContext db) =>
+{
+    var file = await db.FileRecords.FindAsync(id);
+    if (file == null)
+        return Results.NotFound(new { error = $"Không tìm thấy file id = {id}." });
+
+    var jobs = db.ProcessingJobs.Where(j => j.FileRecordId == id);
+    if (type != null)
+    {
+        if (!Enum.TryParse<ProcessingType>(type, ignoreCase: true, out var processingType))
+            return Results.BadRequest(new { error = "type phải là 'Thumbnail' hoặc 'Compress'." });
+        jobs = jobs.Where(j => j.ProcessingType == processingType);
+    }
+
+    var completed = await jobs
+        .Where(j => j.Status == JobStatus.Completed)
+        .OrderByDescending(j => j.Id)
+        .FirstOrDefaultAsync();
+
+    if (completed == null)
+    {
+        var latest = await jobs.OrderByDescending(j => j.Id).FirstOrDefaultAsync();
+        if (latest == null)
+            return Results.NotFound(new
+            {
+                error = type == null
+                    ? "File này chưa có job xử lý nào. Hãy tạo job bằng POST /jobs."
+                    : $"File này chưa có job {type} nào. Hãy tạo job bằng POST /jobs."
+            });
+
+        return Results.Json(new
+        {
+            error = $"Kết quả chưa sẵn sàng: job {latest.Id} đang ở trạng thái {latest.Status}.",
+            jobId  = latest.Id,
+            status = latest.Status.ToString(),
+            latest.ErrorMessage
+        }, statusCode: StatusCodes.Status409Conflict);
+    }
+
+    if (string.IsNullOrEmpty(completed.ResultPath) || !File.Exists(completed.ResultPath))
+        return Results.NotFound(new { error = "File kết quả không còn trên server." });
+
+    var (contentType, downloadName) = completed.ProcessingType switch
+    {
+        ProcessingType.Thumbnail => ("image/jpeg", $"{Path.GetFileNameWithoutExtension(file.OriginalFileName)}_thumb.jpg"),
+        _                        => ("application/gzip", $"{file.OriginalFileName}.gz")
+    };
+
+    return Results.File(completed.ResultPath, contentType, downloadName);
+})
+.WithName("GetFileResult");
+
 app.Run();
+
+static class FileRules
+{
+    public const long MaxFileSize = 10 * 1024 * 1024; // 10 MB
+
+    public static readonly HashSet<string> ImageExtensions =
+        [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"];
+
+    public static readonly HashSet<string> AllowedExtensions =
+        [.. ImageExtensions, ".txt", ".csv", ".json", ".xml", ".pdf", ".doc", ".docx", ".xls", ".xlsx"];
+}
