@@ -26,6 +26,13 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Development
       - RabbitMQ__Host=rabbitmq
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 8s
+      retries: 3
+      start_period: 15s
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -41,8 +48,16 @@ services:
     environment:
       - RabbitMQ__Host=rabbitmq
       - Worker__DelaySeconds=3
+    restart: on-failure
+    healthcheck:
+      # Worker ghi file heartbeat mỗi 5 giây khi còn kết nối RabbitMQ
+      test: ["CMD-SHELL", "find /tmp/worker-heartbeat -newermt '20 seconds ago' | grep -q ."]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       rabbitmq:
         condition: service_healthy
       api:
-        condition: service_started
+        condition: service_healthy

@@ -255,6 +255,24 @@ app.MapGet("/files/{id:int}/result", async (int id, string? type, AppDbContext d
 })
 .WithName("GetFileResult");
 
+// =====================
+// GET /health — Kiểm tra API, database và RabbitMQ
+// =====================
+app.MapGet("/health", async (AppDbContext db, RabbitMqPublisher publisher) =>
+{
+    var database = await db.Database.CanConnectAsync();
+    var rabbitMq = await publisher.CanConnectAsync();
+    var healthy = database && rabbitMq;
+
+    return Results.Json(new
+    {
+        status   = healthy ? "Healthy" : "Unhealthy",
+        database = database ? "OK" : "Error",
+        rabbitMq = rabbitMq ? "OK" : "Error"
+    }, statusCode: healthy ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
+})
+.WithName("Health");
+
 app.Run();
 
 static class FileRules

@@ -6,7 +6,6 @@ using FileProcessing.Worker.Services;
 using Microsoft.EntityFrameworkCore;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using RabbitMQ.Client.Exceptions;
 
 namespace FileProcessing.Worker;
 
@@ -16,7 +15,16 @@ public class Worker(
     FileProcessor processor,
     IConfiguration config) : BackgroundService
 {
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
+
     private readonly int _delaySeconds = config.GetValue("Worker:DelaySeconds", 0);
+
+    // Docker healthcheck đọc thời gian sửa của file này để biết Worker còn hoạt động
+    private readonly string _heartbeatFile = Path.Combine(Path.GetTempPath(), "worker-heartbeat");
+
+    // Khi mất kết nối, RabbitMQ gửi lại message trong lúc lần xử lý cũ có thể còn đang chạy
+    private readonly SemaphoreSlim _jobLock = new(1, 1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -24,43 +32,107 @@ public class Worker(
         {
             HostName = config["RabbitMQ:Host"] ?? "localhost",
             UserName = config["RabbitMQ:User"] ?? "guest",
-            Password = config["RabbitMQ:Password"] ?? "guest"
+            Password = config["RabbitMQ:Password"] ?? "guest",
+            AutomaticRecoveryEnabled = false
         };
 
-        await using var connection = await ConnectWithRetryAsync(factory, stoppingToken);
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
-
-        await channel.QueueDeclareAsync(QueueNames.FileProcessingJobs, durable: true, exclusive: false,
-            autoDelete: false, cancellationToken: stoppingToken);
-
-        // Mỗi lần chỉ nhận 1 message, xử lý xong mới nhận tiếp
-        await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false, stoppingToken);
-
-        var consumer = new AsyncEventingBasicConsumer(channel);
-        consumer.ReceivedAsync += async (_, ea) =>
+        while (!stoppingToken.IsCancellationRequested)
         {
-            JobMessage? message = null;
             try
             {
-                message = JsonSerializer.Deserialize<JobMessage>(ea.Body.Span);
+                await ConsumeUntilDisconnectedAsync(factory, stoppingToken);
+                logger.LogWarning("Mất kết nối RabbitMQ, kết nối lại sau {Delay} giây...", RetryDelay.TotalSeconds);
             }
-            catch (JsonException) { }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning("Chưa kết nối được RabbitMQ ({Host}): {Error}. Thử lại sau {Delay} giây...",
+                    factory.HostName, ex.Message, RetryDelay.TotalSeconds);
+            }
 
+            await Task.Delay(RetryDelay, stoppingToken);
+        }
+    }
+
+    private async Task ConsumeUntilDisconnectedAsync(ConnectionFactory factory, CancellationToken ct)
+    {
+        await using var connection = await factory.CreateConnectionAsync(ct);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
+
+        await channel.QueueDeclareAsync(QueueNames.FileProcessingJobs, durable: true, exclusive: false,
+            autoDelete: false, cancellationToken: ct);
+
+        // Mỗi lần chỉ nhận 1 message, xử lý xong mới nhận tiếp
+        await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false, ct);
+
+        var consumer = new AsyncEventingBasicConsumer(channel);
+        consumer.ReceivedAsync += (_, ea) => OnMessageAsync(channel, ea, ct);
+
+        await channel.BasicConsumeAsync(QueueNames.FileProcessingJobs, autoAck: false, consumer, ct);
+        logger.LogInformation("Worker đang lắng nghe queue '{Queue}'...", QueueNames.FileProcessingJobs);
+
+        do
+        {
+            await File.WriteAllTextAsync(_heartbeatFile, DateTime.UtcNow.ToString("O"), ct);
+            await Task.Delay(HeartbeatInterval, ct);
+        } while (channel.IsOpen && consumer.IsRunning);
+    }
+
+    private async Task OnMessageAsync(IChannel channel, BasicDeliverEventArgs ea, CancellationToken ct)
+    {
+        try
+        {
+            var message = ParseMessage(ea.Body.Span);
             if (message == null)
             {
-                logger.LogWarning("Message không hợp lệ, bỏ qua.");
-                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false);
+                logger.LogWarning("Message không hợp lệ, loại khỏi queue.");
+                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, ct);
                 return;
             }
 
-            await HandleJobAsync(message, stoppingToken);
-            await channel.BasicAckAsync(ea.DeliveryTag, multiple: false);
-        };
+            try
+            {
+                await _jobLock.WaitAsync(ct);
+                try
+                {
+                    await HandleJobAsync(message, ct);
+                }
+                finally
+                {
+                    _jobLock.Release();
+                }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // Lỗi xử lý file đã được ghi thành Failed; tới đây là lỗi hạ tầng (vd. DB) nên trả lại queue để làm lại
+                logger.LogError("Job {JobId}: lỗi hệ thống - {Error}. Trả message về queue sau {Delay} giây.",
+                    message.JobId, ex.Message, RetryDelay.TotalSeconds);
+                await Task.Delay(RetryDelay, ct);
+                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, ct);
+                return;
+            }
 
-        await channel.BasicConsumeAsync(QueueNames.FileProcessingJobs, autoAck: false, consumer, stoppingToken);
-        logger.LogInformation("Worker đang lắng nghe queue '{Queue}'...", QueueNames.FileProcessingJobs);
+            await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Worker đang tắt: message chưa ack nên RabbitMQ sẽ tự gửi lại
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Không gửi được ack/nack: {Error}. RabbitMQ sẽ gửi lại message.", ex.Message);
+        }
+    }
 
-        await Task.Delay(Timeout.Infinite, stoppingToken);
+    private static JobMessage? ParseMessage(ReadOnlySpan<byte> body)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<JobMessage>(body);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private async Task HandleJobAsync(JobMessage message, CancellationToken ct)
@@ -107,21 +179,5 @@ public class Worker(
 
         job.ProcessedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-    }
-
-    private async Task<IConnection> ConnectWithRetryAsync(ConnectionFactory factory, CancellationToken ct)
-    {
-        while (true)
-        {
-            try
-            {
-                return await factory.CreateConnectionAsync(ct);
-            }
-            catch (BrokerUnreachableException)
-            {
-                logger.LogWarning("Chưa kết nối được RabbitMQ ({Host}), thử lại sau 5 giây...", factory.HostName);
-                await Task.Delay(TimeSpan.FromSeconds(5), ct);
-            }
-        }
     }
 }
