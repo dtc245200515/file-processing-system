@@ -166,7 +166,7 @@ public class Worker(
             if (_delaySeconds > 0)
                 await Task.Delay(TimeSpan.FromSeconds(_delaySeconds), ct);
 
-            job.ResultPath = await processor.ProcessAsync(job.FileRecord.FilePath, job.ProcessingType, ct);
+            job.ResultPath = await processor.ProcessAsync(job.FileRecord.StoredFileName, job.ProcessingType, ct);
             job.Status = JobStatus.Completed;
             logger.LogInformation("Job {JobId}: Completed -> {Result}", job.Id, job.ResultPath);
         }

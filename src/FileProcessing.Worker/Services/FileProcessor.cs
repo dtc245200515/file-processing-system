@@ -1,32 +1,32 @@
 using System.IO.Compression;
 using FileProcessing.Shared.Models;
+using FileProcessing.Shared.Storage;
 using SkiaSharp;
 
 namespace FileProcessing.Worker.Services;
 
-public class FileProcessor
+public class FileProcessor(StoragePaths storage)
 {
     private const int ThumbnailSize = 200;
-    private readonly string _resultDir = Path.Combine(Directory.GetCurrentDirectory(), "results");
 
-    public async Task<string> ProcessAsync(string inputPath, ProcessingType type, CancellationToken ct)
+    public async Task<string> ProcessAsync(string storedFileName, ProcessingType type, CancellationToken ct)
     {
+        var inputPath = storage.Upload(storedFileName);
         if (!File.Exists(inputPath))
             throw new FileNotFoundException($"Không tìm thấy file gốc: {inputPath}");
 
-        Directory.CreateDirectory(_resultDir);
-
-        return type switch
+        var resultName = type switch
         {
             ProcessingType.Thumbnail => await CreateThumbnailAsync(inputPath, ct),
             ProcessingType.Compress  => await CompressAsync(inputPath, ct),
             _ => throw new NotSupportedException($"Không hỗ trợ kiểu xử lý {type}.")
         };
+        return $"results/{resultName}";
     }
 
     private async Task<string> CreateThumbnailAsync(string inputPath, CancellationToken ct)
     {
-        var outputPath = Path.Combine(_resultDir, $"{Path.GetFileNameWithoutExtension(inputPath)}_thumb.jpg");
+        var resultName = $"{Path.GetFileNameWithoutExtension(inputPath)}_thumb.jpg";
 
         using var original = SKBitmap.Decode(inputPath)
             ?? throw new InvalidOperationException("File không phải là ảnh hợp lệ, không tạo được thumbnail.");
@@ -40,21 +40,21 @@ public class FileProcessor
         using var image = SKImage.FromBitmap(resized);
         using var data = image.Encode(SKEncodedImageFormat.Jpeg, 85);
 
-        await using var output = File.Create(outputPath);
+        await using var output = File.Create(storage.Result(resultName));
         data.SaveTo(output);
 
-        return outputPath;
+        return resultName;
     }
 
     private async Task<string> CompressAsync(string inputPath, CancellationToken ct)
     {
-        var outputPath = Path.Combine(_resultDir, $"{Path.GetFileName(inputPath)}.gz");
+        var resultName = $"{Path.GetFileName(inputPath)}.gz";
 
         await using var input = File.OpenRead(inputPath);
-        await using var output = File.Create(outputPath);
+        await using var output = File.Create(storage.Result(resultName));
         await using var gzip = new GZipStream(output, CompressionLevel.Optimal);
         await input.CopyToAsync(gzip, ct);
 
-        return outputPath;
+        return resultName;
     }
 }

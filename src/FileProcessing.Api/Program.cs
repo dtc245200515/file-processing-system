@@ -3,13 +3,18 @@ using FileProcessing.Api.Services;
 using FileProcessing.Shared.Data;
 using FileProcessing.Shared.Messages;
 using FileProcessing.Shared.Models;
+using FileProcessing.Shared.Storage;
 using Microsoft.EntityFrameworkCore;
+
+// Để terminal Windows hiện đúng tiếng Việt
+Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Đăng ký DbContext với SQLite
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlite("Data Source=/app/data/fileprocessing.db"));
+var storage = new StoragePaths(builder.Configuration["Storage:Root"]);
+builder.Services.AddSingleton(storage);
+builder.Services.AddDbContext<AppDbContext>(options => options.UseSqlite(storage.ConnectionString));
 
 builder.Services.AddSingleton<RabbitMqPublisher>();
 
@@ -57,13 +62,9 @@ app.MapPost("/files", async (IFormFile? file, AppDbContext db) =>
             allowed = FileRules.AllowedExtensions.Order()
         });
 
-    // Tạo thư mục lưu file
-    var uploadDir = Path.Combine(Directory.GetCurrentDirectory(), "uploads");
-    Directory.CreateDirectory(uploadDir);
-
     // Tạo tên file duy nhất
     var storedFileName = $"{Guid.NewGuid()}{extension}";
-    var filePath = Path.Combine(uploadDir, storedFileName);
+    var filePath = storage.Upload(storedFileName);
 
     // Lưu file lên disk
     using (var stream = File.Create(filePath))
@@ -74,7 +75,7 @@ app.MapPost("/files", async (IFormFile? file, AppDbContext db) =>
     {
         OriginalFileName = originalName,
         StoredFileName   = storedFileName,
-        FilePath         = filePath,
+        FilePath         = $"uploads/{storedFileName}",
         ContentType      = file.ContentType,
         FileSize         = file.Length,
         UploadedAt       = DateTime.UtcNow
@@ -242,7 +243,8 @@ app.MapGet("/files/{id:int}/result", async (int id, string? type, AppDbContext d
         }, statusCode: StatusCodes.Status409Conflict);
     }
 
-    if (string.IsNullOrEmpty(completed.ResultPath) || !File.Exists(completed.ResultPath))
+    var resultPath = storage.Result(completed.ResultPath ?? "");
+    if (!File.Exists(resultPath))
         return Results.NotFound(new { error = "File kết quả không còn trên server." });
 
     var (contentType, downloadName) = completed.ProcessingType switch
@@ -251,7 +253,7 @@ app.MapGet("/files/{id:int}/result", async (int id, string? type, AppDbContext d
         _                        => ("application/gzip", $"{file.OriginalFileName}.gz")
     };
 
-    return Results.File(completed.ResultPath, contentType, downloadName);
+    return Results.File(resultPath, contentType, downloadName);
 })
 .WithName("GetFileResult");
 
